@@ -158,24 +158,31 @@ public class ConfigManager {
             }
         }
 
+        reloadConfig(false);
+    }
+
+    private boolean reloadConfig(boolean force) {
         boolean providerSuccess = false;
         if (context != null && !skipProviderReload) {
             providerSuccess = reloadFromProvider();
         }
 
         if (!providerSuccess && ENABLE_LEGACY_FILE_ACCESS) {
-            reloadFromFile();
+            synchronized (configWriteLock) {
+                reloadFromFile(force);
+            }
         }
+        return providerSuccess;
     }
 
     /**
      * 强制重新加载配置，忽略防抖时间限制和文件修改时间检查。
      * 用于 ContentObserver.onChange() 等需要立即读取最新配置的场景。
+     * @return 是否通过 Provider 加载了配置
      */
-    public void forceReload() {
-        lastReloadTime.set(0); // 重置防抖
-        lastLoadedTime = 0; // 重置文件时间戳，强制重读文件
-        reload();
+    public boolean forceReload() {
+        lastReloadTime.set(System.currentTimeMillis());
+        return reloadConfig(true);
     }
 
     private boolean reloadFromProvider() {
@@ -327,15 +334,13 @@ public class ConfigManager {
         }
     }
 
-    private void reloadFromFile() {
+    private void reloadFromFile(boolean force) {
         File configFile = new File(DEFAULT_CONFIG_DIR, CONFIG_FILE_NAME);
         if (configFile.exists()) {
             long fileModTime = configFile.lastModified();
             // fileModTime==0 means we couldn't get modification time (external storage
             // restriction).
-            // When lastLoadedTime==0 (forceReload triggered), always read regardless of
-            // timestamp.
-            boolean shouldRead = (lastLoadedTime == 0) || (fileModTime > 0 && fileModTime > lastLoadedTime);
+            boolean shouldRead = force || lastLoadedTime == 0 || fileModTime > lastLoadedTime;
             if (shouldRead) {
                 try {
                     StringBuilder stringBuilder = new StringBuilder();

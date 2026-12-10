@@ -86,13 +86,9 @@ public class VideoProvider extends ContentProvider {
         }
         String lastPathSegment = uri.getLastPathSegment();
         if (IpcContract.PATH_CONFIG.equals(lastPathSegment)) {
-            configManager.reload();
-            // If configData is still empty after reload, try force reload once more
+            // A configuration notification must see the selection just saved by the picker.
+            configManager.forceReload();
             org.json.JSONObject data = configManager.getConfigData();
-            if (data == null || data.length() == 0) {
-                configManager.forceReload();
-                data = configManager.getConfigData();
-            }
             android.database.MatrixCursor cursor = new android.database.MatrixCursor(
                     new String[] { "key", "value", "type" });
             if (data != null) {
