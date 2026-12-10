@@ -10,7 +10,11 @@ import io.github.zensu357.camswap.IpcContract;
 import io.github.zensu357.camswap.MediaSourceDescriptor;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -90,17 +94,15 @@ public class VideoManager {
             return null;
         }
 
-        // 1. First check if we have a cached private video file in app's private filesDir
         File privateFile = new File(toast_content.getFilesDir(), "vcam_private.mp4");
-        if (privateFile.exists() && privateFile.length() > 0 && privateFile.canRead()) {
-            try {
-                return ParcelFileDescriptor.open(privateFile, ParcelFileDescriptor.MODE_READ_ONLY);
-            } catch (Exception e) {
-                log("【CS】[Private] 打开私有视频 Fd 失败: " + e);
+        if (getConfig().getBoolean(ConfigManager.KEY_FORCE_PRIVATE_DIR, false)) {
+            ParcelFileDescriptor privatePfd = openPrivateVideo(privateFile);
+            if (privatePfd != null) {
+                return privatePfd;
             }
         }
 
-        // 2. Query ContentProvider directly (zero-copy native streaming descriptor)
+        // Open the current selection through the provider.
         try {
             ParcelFileDescriptor pfd = toast_content.getContentResolver().openFileDescriptor(IpcContract.URI_VIDEO, "r");
             if (pfd != null) {
@@ -121,7 +123,7 @@ public class VideoManager {
             }
         }
 
-        // 3. Fallback: try opening direct file if permission allows
+        // Try the local path before falling back to a previously delivered copy.
         try {
             String path = getCurrentVideoPath();
             if (path != null) {
@@ -132,33 +134,71 @@ public class VideoManager {
             }
         } catch (Exception ignored) {}
 
+        return openPrivateVideo(privateFile);
+    }
+
+    private static ParcelFileDescriptor openPrivateVideo(File privateFile) {
+        if (privateFile.isFile() && privateFile.length() > 0 && privateFile.canRead()) {
+            try {
+                return ParcelFileDescriptor.open(privateFile, ParcelFileDescriptor.MODE_READ_ONLY);
+            } catch (IOException e) {
+                log("【CS】[Private] 打开私有视频 Fd 失败: " + e);
+            }
+        }
         return null;
     }
 
-    public static void copyToPrivateDir(ParcelFileDescriptor pfd) {
-        if (toast_content == null)
-            return;
-        File privateFile = new File(toast_content.getFilesDir(), "vcam_private.mp4");
-
-        try {
-            long size = pfd.getStatSize();
-            if (privateFile.exists() && privateFile.length() == size) {
-                log("【CS】[Private] 文件大小一致，跳过拷贝 (" + size + " bytes)");
-                return;
+    /** Takes ownership of the descriptor and returns whether the cache changed. */
+    public static boolean copyToPrivateDir(ParcelFileDescriptor pfd) {
+        synchronized (pathLock) {
+            try (FileInputStream input = new ParcelFileDescriptor.AutoCloseInputStream(pfd)) {
+                if (toast_content == null) {
+                    return false;
+                }
+                File privateFile = new File(toast_content.getFilesDir(), "vcam_private.mp4");
+                return refreshPrivateVideo(privateFile, input, pfd.getStatSize());
+            } catch (IOException e) {
+                log("【CS】[Private] 视频拷贝失败: " + e);
+                return false;
             }
+        }
+    }
 
-            log("【CS】[Private] 开始拷贝视频到私有目录 (" + size + " bytes)...");
-            try (java.io.FileInputStream fis = new java.io.FileInputStream(pfd.getFileDescriptor());
-                    java.io.FileOutputStream fos = new java.io.FileOutputStream(privateFile)) {
-                byte[] buf = new byte[8192];
-                int len;
-                while ((len = fis.read(buf)) > 0) {
-                    fos.write(buf, 0, len);
+    static boolean refreshPrivateVideo(File privateFile, FileInputStream input, long size) throws IOException {
+        if (size > 0 && privateFile.length() == size && privateFile.canRead()) {
+            if (hasSameContents(input, privateFile)) {
+                return false;
+            }
+            input.getChannel().position(0);
+        }
+
+        File temporaryFile = File.createTempFile("vcam_private_", ".tmp", privateFile.getParentFile());
+        try {
+            long copied = Files.copy(input, temporaryFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            if (copied == 0 || (size >= 0 && size != copied)) {
+                log("【CS】[Private] 视频文件不完整，保留现有缓存");
+                return false;
+            }
+            Files.move(temporaryFile.toPath(), privateFile.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            log("【CS】[Private] 视频拷贝完成 (" + copied + " bytes)");
+            return true;
+        } finally {
+            temporaryFile.delete();
+        }
+    }
+
+    private static boolean hasSameContents(FileInputStream source, File cachedFile) throws IOException {
+        try (FileInputStream cached = new FileInputStream(cachedFile)) {
+            byte[] sourceBytes = new byte[8192];
+            byte[] cachedBytes = new byte[sourceBytes.length];
+            int count;
+            while ((count = source.read(sourceBytes)) != -1) {
+                if (cached.read(cachedBytes) != count || !Arrays.equals(sourceBytes, cachedBytes)) {
+                    return false;
                 }
             }
-            log("【CS】[Private] 视频拷贝完成 (" + size + " bytes)");
-        } catch (Exception e) {
-            log("【CS】[Private] 视频拷贝失败: " + e);
+            return cached.read() == -1;
         }
     }
 
@@ -293,10 +333,6 @@ public class VideoManager {
                     ParcelFileDescriptor providerPfd = toast_content.getContentResolver().openFileDescriptor(IpcContract.URI_VIDEO, "r");
                     if (providerPfd != null) {
                         copyToPrivateDir(providerPfd);
-                        try {
-                            providerPfd.close();
-                        } catch (Exception e) {
-                        }
                     }
                 } catch (Exception e) {
                     // Provider might not be available

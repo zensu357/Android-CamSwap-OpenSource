@@ -50,10 +50,7 @@ public final class ConfigWatcher {
             public void onChange(boolean selfChange) {
                 super.onChange(selfChange);
                 LogUtil.log("【CS】Provider 配置变更");
-                VideoManager.getConfig().forceReload();
-                notifyCameraSourceChanged();
-                VideoManager.updateVideoPath(false);
-                callback.onMediaSourceChanged();
+                reloadMediaSource(context);
             }
         };
 
@@ -76,12 +73,7 @@ public final class ConfigWatcher {
                     public void onEvent(int event, String path) {
                         if (path != null && path.endsWith(".json")) {
                             LogUtil.log("【CS】文件变更: " + path);
-                            new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                                VideoManager.getConfig().forceReload();
-                                notifyCameraSourceChanged();
-                                VideoManager.updateVideoPath(false);
-                                callback.onMediaSourceChanged();
-                            }, 200);
+                            new Handler(Looper.getMainLooper()).postDelayed(() -> reloadMediaSource(context), 200);
                         }
                     }
                 };
@@ -98,6 +90,17 @@ public final class ConfigWatcher {
 
         // BroadcastReceiver for control signals & configuration updates
         registerBroadcastReceiver(context);
+    }
+
+    private void reloadMediaSource(Context context) {
+        ConfigManager config = VideoManager.getConfig();
+        boolean loadedFromProvider = config.forceReload();
+        notifyCameraSourceChanged();
+        VideoManager.updateVideoPath(false);
+        callback.onMediaSourceChanged();
+        if (!loadedFromProvider) {
+            config.requestConfig(context);
+        }
     }
 
     private void registerBroadcastReceiver(final Context context) {
@@ -153,10 +156,9 @@ public final class ConfigWatcher {
         String newSourceType = config.getString(ConfigManager.KEY_MEDIA_SOURCE_TYPE, ConfigManager.MEDIA_SOURCE_LOCAL);
         String newStreamUrl = config.getString(ConfigManager.KEY_STREAM_URL, "");
 
-        // Always extract video from Binder if attached
-        if (intent.hasExtra(IpcContract.EXTRA_VIDEO_BUNDLE)) {
-            extractVideoFromBinder(intent);
-        }
+        // The observer may already have loaded the new name before Binder delivers its bytes.
+        boolean privateVideoChanged = intent.hasExtra(IpcContract.EXTRA_VIDEO_BUNDLE)
+                && extractVideoFromBinder(intent);
 
         boolean mediaChanged = !oldVideo.equals(newVideo) ||
                 !oldImage.equals(newImage) ||
@@ -165,7 +167,7 @@ public final class ConfigWatcher {
                 !oldSourceType.equals(newSourceType) ||
                 !oldStreamUrl.equals(newStreamUrl);
 
-        if (mediaChanged) {
+        if (mediaChanged || privateVideoChanged) {
             VideoManager.updateVideoPath(false);
             callback.onMediaSourceChanged();
             LogUtil.log("【CS】配置更新: 媒体源变化，重启播放器");
@@ -185,15 +187,15 @@ public final class ConfigWatcher {
         }
     }
 
-    private void extractVideoFromBinder(Intent intent) {
+    private boolean extractVideoFromBinder(Intent intent) {
         android.os.Bundle bundle = intent.getBundleExtra(IpcContract.EXTRA_VIDEO_BUNDLE);
         if (bundle == null) {
-            return;
+            return false;
         }
         android.os.IBinder binder = bundle.getBinder(IpcContract.EXTRA_VIDEO_BINDER);
         if (binder == null) {
             LogUtil.log("【CS】video_binder 为 null");
-            return;
+            return false;
         }
         android.os.Parcel data = android.os.Parcel.obtain();
         android.os.Parcel reply = android.os.Parcel.obtain();
@@ -205,8 +207,7 @@ public final class ConfigWatcher {
                 android.os.ParcelFileDescriptor pfd = android.os.ParcelFileDescriptor.CREATOR.createFromParcel(reply);
                 if (pfd != null) {
                     LogUtil.log("【CS】Binder 视频 FD 已获取，拷贝到私有目录");
-                    VideoManager.copyToPrivateDir(pfd);
-                    pfd.close();
+                    return VideoManager.copyToPrivateDir(pfd);
                 } else {
                     LogUtil.log("【CS】Binder PFD 为 null");
                 }
@@ -217,5 +218,6 @@ public final class ConfigWatcher {
             data.recycle();
             reply.recycle();
         }
+        return false;
     }
 }

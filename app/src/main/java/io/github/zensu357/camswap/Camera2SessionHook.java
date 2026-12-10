@@ -22,6 +22,7 @@ import java.util.Locale;
 
 import java.util.Collections;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.Set;
 import java.util.Map;
 import android.media.ImageWriter;
@@ -2141,6 +2142,7 @@ public final class Camera2SessionHook {
 
     /** 媒体源变更时重启解码器（切换视频/旋转等） */
     public void restartYuvDecoderForSourceChange() {
+        videoSourceRevision.incrementAndGet();
         MediaCodecYuvDecoder dec = yuvDecoder;
         if (dec != null) {
             dec.stop();
@@ -2234,8 +2236,10 @@ public final class Camera2SessionHook {
     }
 
     /** 缓存的 MediaMetadataRetriever 实例，避免每帧都重新创建和 setDataSource */
+    private final AtomicInteger videoSourceRevision = new AtomicInteger();
     private MediaMetadataRetriever cachedRetriever;
     private String cachedRetrieverPath;
+    private int cachedRetrieverRevision;
 
     private Bitmap captureFrameFromVideoFile(int targetWidth, int targetHeight) {
         // Stream mode: MediaMetadataRetriever cannot work with network URLs.
@@ -2245,10 +2249,10 @@ public final class Camera2SessionHook {
             return null;
         }
         try {
+            int sourceRevision = videoSourceRevision.get();
             String currentPath = VideoManager.getCurrentVideoPath();
-            // 复用已有 retriever，只在路径变化时重新创建
             if (cachedRetriever == null || cachedRetrieverPath == null
-                    || !cachedRetrieverPath.equals(currentPath)) {
+                    || !cachedRetrieverPath.equals(currentPath) || cachedRetrieverRevision != sourceRevision) {
                 releaseCachedRetriever();
                 MediaMetadataRetriever retriever = new MediaMetadataRetriever();
                 android.os.ParcelFileDescriptor pfd = VideoManager.getVideoPFD();
@@ -2266,6 +2270,7 @@ public final class Camera2SessionHook {
                 }
                 cachedRetriever = retriever;
                 cachedRetrieverPath = currentPath;
+                cachedRetrieverRevision = sourceRevision;
             }
 
             long positionUs = HookMain.playerManager.getCamera2PlaybackPositionMs() * 1000L;
