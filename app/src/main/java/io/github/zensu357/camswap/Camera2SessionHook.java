@@ -782,7 +782,8 @@ public final class Camera2SessionHook {
                     Surface surface = (Surface) output;
                     boolean isJpeg = isJpegReaderSurface(surface);
                     boolean isYuv = isYuvReaderSurface(surface) || shouldKeepYuvReaderSurfaceForPackage(surface, packageName);
-                    boolean isPreview = (virtualIndex == 0 && !isJpeg);
+                    boolean isPreview = (virtualIndex == 0 && !isJpeg
+                            && (!isYuv || shouldUseFakeYuvBridgeForPackage(packageName)));
 
                     if (isPreview) {
                         Surface vSurface = createVirtualSurface(virtualIndex++);
@@ -837,7 +838,8 @@ public final class Camera2SessionHook {
                 Surface originalSurface = config.getSurface();
                 boolean isJpeg = isJpegReaderSurface(originalSurface);
                 boolean isYuv = isYuvReaderSurface(originalSurface) || shouldKeepYuvReaderSurfaceForPackage(originalSurface, packageName);
-                boolean isPreview = (virtualIndex == 0 && !isJpeg);
+                boolean isPreview = (virtualIndex == 0 && !isJpeg
+                            && (!isYuv || shouldUseFakeYuvBridgeForPackage(packageName)));
 
                 if (isPreview) {
                     Surface vSurface = createVirtualSurface(virtualIndex++);
@@ -2118,6 +2120,51 @@ public final class Camera2SessionHook {
         if (yuvBridgeSessionReady) {
             startOrRestartYuvDecoder();
             startDeferredYuvPumpsIfReady();
+            if (isYuvOnlySession()) {
+                // No preview surface means startPlayback() never runs, so feed the reader from here.
+                yuvOnlyRotation = computeYuvOnlyRotation();
+                LogUtil.log("【CS】YUV-only session, rotation=" + yuvOnlyRotation);
+                startContinuousYuvPumper();
+            }
+        }
+    }
+
+    public volatile String openedCameraId;
+    private volatile int yuvOnlyRotation = 0;
+
+    /** Chromium's capture session has a YUV ImageReader as its only output. */
+    private boolean isYuvOnlySession() {
+        return !shouldUseFakeYuvBridgeForPackage(getCurrentPackageName())
+                && !sessionKeptYuvSurfaces.isEmpty()
+                && previewSurface == null && previewSurface1 == null
+                && readerSurface == null && readerSurface1 == null;
+    }
+
+    /** Total clockwise rotation from the decoded media to the raw frames an app expects. */
+    int yuvOnlySourceRotation(int videoRotation) {
+        int user = VideoManager.getConfig().getInt(ConfigManager.KEY_VIDEO_ROTATION_OFFSET, 0) % 360;
+        return (computeYuvOnlyRotation() + user + 360 + videoRotation) % 360;
+    }
+
+    private int computeYuvOnlyRotation() {
+        try {
+            android.content.Context context = HookMain.toast_content;
+            android.hardware.camera2.CameraManager manager = (android.hardware.camera2.CameraManager)
+                    context.getSystemService(android.content.Context.CAMERA_SERVICE);
+            String cameraId = openedCameraId;
+            android.hardware.camera2.CameraCharacteristics info = manager.getCameraCharacteristics(
+                    cameraId != null ? cameraId : manager.getCameraIdList()[0]);
+            Integer sensor = info.get(android.hardware.camera2.CameraCharacteristics.SENSOR_ORIENTATION);
+            Integer facing = info.get(android.hardware.camera2.CameraCharacteristics.LENS_FACING);
+            int display = ((android.hardware.display.DisplayManager) context
+                    .getSystemService(android.content.Context.DISPLAY_SERVICE))
+                    .getDisplay(android.view.Display.DEFAULT_DISPLAY).getRotation() * 90;
+            boolean back = facing != null
+                    && facing == android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK;
+            return YuvPlaneScaler.compensation(sensor != null ? sensor : 0, display, back);
+        } catch (Throwable t) {
+            LogUtil.log("【CS】YUV-only rotation lookup failed: " + t);
+            return 0;
         }
     }
 
@@ -2579,6 +2626,20 @@ public final class Camera2SessionHook {
         int uvH = imgH / 2;
         int srcUvW = srcW / 2;
         int srcUvH = srcH / 2;
+
+        if (isYuvOnlySession()) {
+            MediaCodecYuvDecoder decoder = yuvDecoder;
+            int rotation = (yuvOnlyRotation + userRotation
+                    + (decoder != null ? decoder.getVideoRotation() : 0)) % 360;
+            int[] vis = YuvPlaneScaler.visible(srcW, srcH, rotation, imgW, imgH);
+            YuvPlaneScaler.draw(ySrc, srcW, srcH, rotation, yBuf, imgW, imgH,
+                    yRowStride, yPixelStride, vis[0], vis[1]);
+            YuvPlaneScaler.draw(uSrc, srcUvW, srcUvH, rotation, uBuf, uvW, uvH,
+                    uRowStride, uPixelStride, vis[0] / 2, vis[1] / 2);
+            YuvPlaneScaler.draw(vSrc, srcUvW, srcUvH, rotation, vBuf, uvW, uvH,
+                    vRowStride, vPixelStride, vis[0] / 2, vis[1] / 2);
+            return;
+        }
 
         if (userRotation == 0) {
             int width = Math.min(imgW, srcW);
