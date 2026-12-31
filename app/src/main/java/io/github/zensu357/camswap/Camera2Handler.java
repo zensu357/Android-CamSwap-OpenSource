@@ -35,6 +35,7 @@ public class Camera2Handler implements ICameraHandler {
         hookAddTarget(classLoader, packageName);
         hookRemoveTarget(classLoader, packageName);
         hookBuild(classLoader, packageName);
+        SourceShapedSizes.install(packageName);
 
         // Pre-install session hooks on CameraDeviceImpl (framework internal class).
         // This ensures createCaptureSession interception works even if
@@ -63,6 +64,7 @@ public class Camera2Handler implements ICameraHandler {
                 Object[] args = toArgs(chain.getArgs());
                 try {
                     if (args[1] != null) {
+                        HookMain.camera2Hook.openedCameraId = (String) args[0];
                         HookMain.c2_state_cb = (CameraDevice.StateCallback) args[1];
                         HookMain.c2_state_callback = args[1].getClass();
                         File file = HookGuards.resolveVideoFile(true);
@@ -95,6 +97,7 @@ public class Camera2Handler implements ICameraHandler {
                 Object[] args = toArgs(chain.getArgs());
                 try {
                     if (args[2] != null) {
+                        HookMain.camera2Hook.openedCameraId = (String) args[0];
                         HookMain.c2_state_cb = (CameraDevice.StateCallback) args[2];
                         HookMain.c2_state_callback = args[2].getClass();
                         File file = HookGuards.resolveVideoFile(true);
